@@ -51,6 +51,10 @@ func TestPrepareAudioConvertsBrowserRecording(t *testing.T) {
 	if err != nil || !isOggOpus(p) {
 		t.Fatalf("output is not ogg/opus: %+v %v", p, err)
 	}
+	info, err := inspectOggOpus(got.Media.Path)
+	if err != nil || !info.isNativeVoiceCompatible() {
+		t.Fatalf("voice note output is not iOS-compatible code-3 opus: %+v %v", info, err)
+	}
 	if got.Seconds != 3 {
 		t.Fatalf("seconds = %d, want 3", got.Seconds)
 	}
@@ -70,10 +74,22 @@ func TestPrepareAudioConvertsBrowserRecording(t *testing.T) {
 func TestPrepareAudioKeepsCompatibleInput(t *testing.T) {
 	requireFFmpeg(t)
 	ctx := context.Background()
-	ogg := generated(t, "voice.ogg", "-f", "lavfi", "-i", "sine=duration=2", "-c:a", "libopus", "-f", "ogg")
-	got, err := prepareOutgoingAudio(ctx, ogg, true, true)
+	// Plain FFmpeg 48kHz code-0 Ogg/Opus is rejected by iOS WhatsApp PTT and must be normalized.
+	code0 := generated(t, "voice_code0.ogg", "-f", "lavfi", "-i", "sine=duration=2", "-c:a", "libopus", "-f", "ogg")
+	normalized, err := prepareOutgoingAudio(ctx, code0, true, true)
+	if err != nil || normalized.Media == nil || !normalized.Converted {
+		t.Fatalf("48kHz code-0 ogg/opus voice note must be normalized: %+v %v", normalized, err)
+	}
+	defer normalized.Media.Close()
+	info, err := inspectOggOpus(normalized.Media.Path)
+	if err != nil || !info.isNativeVoiceCompatible() {
+		t.Fatalf("normalized voice note is not native code-3: %+v %v", info, err)
+	}
+
+	// An already native-compatible (mono voice-band code-3, clean tags) voice note is sent unchanged.
+	got, err := prepareOutgoingAudio(ctx, normalized.Media, true, true)
 	if err != nil || got.Media != nil || got.Converted {
-		t.Fatalf("ogg/opus voice note must be sent unchanged: %+v %v", got, err)
+		t.Fatalf("native code-3 voice note must be sent unchanged: %+v %v", got, err)
 	}
 	if got.Seconds != 2 || len(got.Waveform) != 64 {
 		t.Fatalf("duration/waveform missing for unchanged voice note: %+v", got)
@@ -178,6 +194,13 @@ func TestOutgoingMediaOperationsRespectCapacity(t *testing.T) {
 		}},
 		{"transcode", func(ctx context.Context) error {
 			out, err := ffmpegTranscode(ctx, media, "voice")
+			if out != nil {
+				out.Close()
+			}
+			return err
+		}},
+		{"repacketize", func(ctx context.Context) error {
+			out, err := repacketizeOggOpusToCode3(ctx, media)
 			if out != nil {
 				out.Close()
 			}
