@@ -70,3 +70,5 @@ require (
 	golang.org/x/sys v0.48.0
 	rsc.io/qr v0.2.0 // indirect
 )
+
+replace go.mau.fi/whatsmeow => github.com/Alg0rix/whatsmeow v0.0.0-20261216094026-950fec4ba4bf

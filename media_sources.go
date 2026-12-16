@@ -211,6 +211,22 @@ type mediaUploader interface {
 }
 
 func uploadMedia(parent context.Context, client mediaUploader, media *mediaFile, kind whatsmeow.MediaType) (whatsmeow.UploadResponse, error) {
+	return uploadWith(parent, media, func(ctx context.Context, r io.Reader, out io.ReadWriteSeeker) (whatsmeow.UploadResponse, error) {
+		return client.UploadReader(ctx, r, out, kind)
+	})
+}
+
+// voiceNoteUploader uploads to the "ptt" media path. WhatsApp files the blob under a
+// different directPath type there, and iOS cannot fetch a PTT message stored as plain audio.
+type voiceNoteUploader interface {
+	UploadVoiceNoteReader(context.Context, io.Reader, io.ReadWriteSeeker) (whatsmeow.UploadResponse, error)
+}
+
+func uploadVoiceNote(parent context.Context, client voiceNoteUploader, media *mediaFile) (whatsmeow.UploadResponse, error) {
+	return uploadWith(parent, media, client.UploadVoiceNoteReader)
+}
+
+func uploadWith(parent context.Context, media *mediaFile, upload func(context.Context, io.Reader, io.ReadWriteSeeker) (whatsmeow.UploadResponse, error)) (whatsmeow.UploadResponse, error) {
 	ctx, cancel, err := mediaContext(parent)
 	if err != nil {
 		return whatsmeow.UploadResponse{}, err
@@ -233,7 +249,7 @@ func uploadMedia(parent context.Context, client mediaUploader, media *mediaFile,
 	}
 	defer scratch.Close()
 	defer out.Close()
-	return client.UploadReader(ctx, contextReader{ctx, r}, out, kind)
+	return upload(ctx, contextReader{ctx, r}, out)
 }
 func mediaThumbnail(parent context.Context, media *mediaFile) ([]byte, error) {
 	ctx, cancel, err := mediaContext(parent)

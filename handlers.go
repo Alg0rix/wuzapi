@@ -1328,7 +1328,11 @@ func (s *server) SendAudio() http.HandlerFunc {
 			t.Waveform = prepared.Waveform
 		}
 
-		uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
+		if ptt {
+			uploaded, err = uploadVoiceNote(r.Context(), client, media)
+		} else {
+			uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
+		}
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
 			return
