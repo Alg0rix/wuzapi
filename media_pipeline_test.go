@@ -917,3 +917,20 @@ func TestDocumentMimeSourceProvenance(t *testing.T) {
 		}
 	})
 }
+
+type fakeVoiceNoteUploader struct{ called *bool }
+
+func (f fakeVoiceNoteUploader) UploadVoiceNoteReader(ctx context.Context, r io.Reader, scratch io.ReadWriteSeeker) (whatsmeow.UploadResponse, error) {
+	*f.called = true
+	plain, err := io.ReadAll(r)
+	return whatsmeow.UploadResponse{FileLength: uint64(len(plain))}, err
+}
+
+func TestVoiceNoteUsesPTTUploadPath(t *testing.T) {
+	source := testMedia(t, []byte("OggS voice note"))
+	called := false
+	response, err := uploadVoiceNote(context.Background(), fakeVoiceNoteUploader{&called}, source)
+	if err != nil || !called || response.FileLength != uint64(source.Size) {
+		t.Fatalf("voice note upload: called=%v %+v %v", called, response, err)
+	}
+}

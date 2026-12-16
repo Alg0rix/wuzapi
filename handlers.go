@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go.mau.fi/util/random"
 	"image"
 	"image/jpeg"
 	"net/http"
@@ -1328,7 +1329,11 @@ func (s *server) SendAudio() http.HandlerFunc {
 			t.Waveform = prepared.Waveform
 		}
 
-		uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
+		if ptt {
+			uploaded, err = uploadVoiceNote(r.Context(), client, media)
+		} else {
+			uploaded, err = uploadMedia(r.Context(), client, media, whatsmeow.MediaAudio)
+		}
 		if err != nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New(fmt.Sprintf("failed to upload file: %v", err)))
 			return
@@ -1382,6 +1387,17 @@ func (s *server) SendAudio() http.HandlerFunc {
 			}
 			msg.AudioMessage.ContextInfo.IsForwarded = proto.Bool(true)
 		}
+
+		// Recent clients set the E2EE media key domain on every voice note and
+		// carry a per-message secret; iOS treats media without them as unavailable.
+		if msg.AudioMessage.ContextInfo == nil {
+			msg.AudioMessage.ContextInfo = &waE2E.ContextInfo{}
+		}
+		msg.AudioMessage.ContextInfo.MediaDomainInfo = &waE2E.MediaDomainInfo{
+			MediaKeyDomain: waE2E.MediaKeyDomain_MEDIA_KEY_DOMAIN_E2EE.Enum(),
+			E2EeMediaKey:   uploaded.MediaKey,
+		}
+		msg.MessageContextInfo = &waE2E.MessageContextInfo{MessageSecret: random.Bytes(32)}
 
 		resp, err = sendMessageWithRecovery(txtid, client, context.Background(), recipient, msg, whatsmeow.SendRequestExtra{ID: msgid})
 		if err != nil {
