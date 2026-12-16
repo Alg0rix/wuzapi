@@ -1346,6 +1346,9 @@ func (s *server) SendAudio() http.HandlerFunc {
 				PTT:           &ptt,
 				Seconds:       proto.Uint32(t.Seconds),
 				Waveform:      t.Waveform,
+				// Every voice note sent by a real WhatsApp client carries this. iOS
+				// clients use it to decide whether the media is still retrievable.
+				MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
 			},
 		}
 
