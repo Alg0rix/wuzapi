@@ -156,13 +156,15 @@ func ffmpegTranscode(ctx context.Context, src *mediaFile, kind string) (*mediaFi
 	limit, mime, name := audioTranscodeLimit, voiceMime, "audio.ogg"
 	args := []string{"-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file", "-format_whitelist", transcodeDemuxers, "-i", src.Path}
 	switch kind {
-	case "voice", "audio":
-		channels, bitrate, application := "1", "32k", "voip"
-		if kind == "audio" { // regular audio files keep stereo and more bitrate
-			channels, bitrate, application = "2", "64k", "audio"
-		}
-		args = append(args, "-map", "0:a:0", "-vn", "-ac", channels, "-ar", "48000", "-c:a", "libopus",
-			"-b:a", bitrate, "-application", application, "-t", "3600", "-f", "ogg")
+	case "voice":
+		// Match WhatsApp's native voice profile (16 kHz mono SILK WB, 20ms frames,
+		// stripped metadata) so repacketized code-3 voice notes play on iOS.
+		args = append(args, "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus",
+			"-b:a", "20k", "-application", "voip", "-frame_duration", "20", "-map_metadata", "-1",
+			"-avoid_negative_ts", "make_zero", "-t", "3600", "-f", "ogg")
+	case "audio":
+		args = append(args, "-map", "0:a:0", "-vn", "-ac", "2", "-ar", "48000", "-c:a", "libopus",
+			"-b:a", "64k", "-application", "audio", "-t", "3600", "-f", "ogg")
 	case "video":
 		limit, mime, name = videoTranscodeLimit, videoMime, "video.mp4"
 		args = append(args, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
@@ -265,23 +267,57 @@ type preparedAudio struct {
 
 // prepareOutgoingAudio converts audio WhatsApp would not play and fills in the
 // duration and, for voice notes, the waveform. Errors mean the input could not
-// be converted; probe failures fall back to the legacy behavior (zero value).
+// be converted; probe failures fall back to the legacy behavior (zero value),
+// except mono voice-band code-0 Ogg/Opus voice notes which are repacketized in Go.
 func prepareOutgoingAudio(ctx context.Context, media *mediaFile, ptt, convert bool) (preparedAudio, error) {
 	probe, err := probeOutgoingMedia(ctx, media.Path)
 	if err != nil {
+		if convert && ptt {
+			if info, inspectErr := inspectOggOpus(media.Path); inspectErr == nil && info.canRepacketizeLosslessly() {
+				if repacketized, repErr := repacketizeOggOpusToCode3(ctx, media); repErr == nil {
+					return preparedAudio{Media: repacketized, Mime: voiceMime, Converted: true}, nil
+				}
+			}
+		}
 		return preparedAudio{}, nil
 	}
 	result := preparedAudio{Seconds: roundSeconds(probe.Duration)}
 	source := media
-	if convert && ((ptt && !isOggOpus(probe)) || (!ptt && !isWhatsAppAudio(probe))) {
+	if convert && ptt {
+		info, inspectErr := inspectOggOpus(media.Path)
+		switch {
+		case inspectErr == nil && info.isNativeVoiceCompatible():
+			// Already mono voice-band code-3 Ogg/Opus with clean tags.
+		case inspectErr == nil && info.canRepacketizeLosslessly():
+			out, err := repacketizeOggOpusToCode3(ctx, media)
+			if err != nil {
+				return preparedAudio{}, err
+			}
+			result.Media, result.Mime, result.Converted, source = out, voiceMime, true, out
+		default:
+			if probe.Audio == "" {
+				return preparedAudio{}, errors.New("audio has no audio stream")
+			}
+			transcoded, err := transcodeOutgoingMedia(ctx, media, "voice")
+			if err != nil {
+				return preparedAudio{}, err
+			}
+			out, err := repacketizeOggOpusToCode3(ctx, transcoded)
+			if err != nil {
+				transcoded.Close()
+				return preparedAudio{}, err
+			}
+			transcoded.Close()
+			result.Media, result.Mime, result.Converted, source = out, voiceMime, true, out
+			if p, err := probeOutgoingMedia(ctx, out.Path); err == nil && p.Duration > 0 {
+				result.Seconds = roundSeconds(p.Duration)
+			}
+		}
+	} else if convert && !ptt && !isWhatsAppAudio(probe) {
 		if probe.Audio == "" {
 			return preparedAudio{}, errors.New("audio has no audio stream")
 		}
-		kind := "audio"
-		if ptt {
-			kind = "voice"
-		}
-		out, err := transcodeOutgoingMedia(ctx, media, kind)
+		out, err := transcodeOutgoingMedia(ctx, media, "audio")
 		if err != nil {
 			return preparedAudio{}, err
 		}
