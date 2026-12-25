@@ -1056,6 +1056,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			MediaDelivery string `db:"media_delivery"`
 		}
 
+		// Fill SenderAlt / RecipientAlt with the phone-number JID from the LID
+		// map when WhatsApp only sent a LID, before the event is cached or posted.
+		fillMessageAltPNsFromClient(mycli.WAClient, &evt.Info.MessageSource)
+
 		lastMessageCache.Set(mycli.userID, &evt.Info, cache.DefaultExpiration)
 		if disappearing != nil {
 			disappearing.learnFromMessage(mycli.userID, ownAccountJID(mycli.WAClient), evt.Info.Chat, lidAliasesFor(mycli.WAClient), evt.Message, evt.Info.Timestamp)
