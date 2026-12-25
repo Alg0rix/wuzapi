@@ -2507,73 +2507,28 @@ func (s *server) SendButtons() http.HandlerFunc {
 
 // SendList
 func (s *server) SendList() http.HandlerFunc {
-
-	// ── Input structs ────────────────────────────────────────────────────────
-
-	type listItem struct {
-		Title       string `json:"title"`
-		Description string `json:"desc"`
-		// ID fallback chain: RowId → RowID → rowId → rowID → title
-		RowId  string `json:"RowId"`
-		RowID  string `json:"RowID"`
-		Rowid  string `json:"rowId"`
-		Rowid2 string `json:"rowID"`
-	}
-
-	type section struct {
-		Title string     `json:"title"`
-		Rows  []listItem `json:"rows"`
-	}
-
-	type listRequest struct {
-		Phone      string     `json:"Phone"`
-		ButtonText string     `json:"ButtonText"` // Label on the "open list" button (default: "Select")
-		Desc       string     `json:"Desc"`       // Main body text. Fallback: Body, body, text
-		Body       string     `json:"Body"`
-		Body2      string     `json:"body"`
-		Text       string     `json:"text"`
-		TopText    string     `json:"TopText"`    // Optional header title
-		FooterText string     `json:"FooterText"` // Optional footer (optional)
-		Sections   []section  `json:"Sections"`   // Preferred: multi-section
-		List       []listItem `json:"List"`       // Legacy: flat list (wrapped in single section)
-		Id         string     `json:"Id"`         // Optional custom message ID
-
-		ContextInfo   waE2E.ContextInfo `json:"ContextInfo"`
-		QuotedMessage *waE2E.Message    `json:"QuotedMessage,omitempty"`
-	}
-
-	// ── Handler ──────────────────────────────────────────────────────────────
-
 	return func(w http.ResponseWriter, r *http.Request) {
 		txtid := r.Context().Value("userinfo").(Values).Get("Id")
+		client := clientManager.GetWhatsmeowClient(txtid)
 
-		if clientManager.GetWhatsmeowClient(txtid) == nil {
+		if client == nil {
 			s.Respond(w, r, http.StatusInternalServerError, errors.New("no session"))
 			return
 		}
 
-		// ── 1. Decode ────────────────────────────────────────────────────────
-
-		var req listRequest
+		var req listSendInput
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("could not decode Payload"))
 			return
 		}
 
-		// Resolve body with fallbacks
-		body := strings.TrimSpace(req.Desc)
-		if body == "" {
-			body = strings.TrimSpace(req.Body)
-		}
-		if body == "" {
-			body = strings.TrimSpace(req.Body2)
-		}
-		if body == "" {
-			body = strings.TrimSpace(req.Text)
+		envelope, err := normalizeButtonEnvelope(req.Envelope)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
+			return
 		}
 
-		// ── 2. Validation ────────────────────────────────────────────────────
-
+		body := resolveListBody(&req)
 		if req.Phone == "" {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing Phone in Payload"))
 			return
@@ -2587,93 +2542,13 @@ func (s *server) SendList() http.HandlerFunc {
 			return
 		}
 
-		// ── 3. Build proto sections ──────────────────────────────────────────
-
-		// resolveRowID picks the first non-empty value from the ID fallback chain.
-		resolveRowID := func(item listItem) string {
-			for _, v := range []string{item.RowId, item.RowID, item.Rowid, item.Rowid2} {
-				if strings.TrimSpace(v) != "" {
-					return strings.TrimSpace(v)
-				}
-			}
-			return strings.TrimSpace(item.Title) // last resort: use title
-		}
-
-		var protoSections []*waE2E.ListMessage_Section
-
-		if len(req.Sections) > 0 {
-			// Multi-section mode (preferred)
-			for _, sec := range req.Sections {
-				var rows []*waE2E.ListMessage_Row
-				for _, item := range sec.Rows {
-					rowTitle := strings.TrimSpace(item.Title)
-					if rowTitle == "" {
-						continue
-					}
-					rowID := resolveRowID(item)
-					if rowID == "" {
-						rowID = rowTitle
-					}
-					row := &waE2E.ListMessage_Row{
-						RowID: proto.String(rowID),
-						Title: proto.String(rowTitle),
-					}
-					if desc := strings.TrimSpace(item.Description); desc != "" {
-						row.Description = proto.String(desc)
-					}
-					rows = append(rows, row)
-				}
-				if len(rows) == 0 {
-					continue
-				}
-				sec2 := &waE2E.ListMessage_Section{Rows: rows}
-				if t := strings.TrimSpace(sec.Title); t != "" {
-					sec2.Title = proto.String(t)
-				}
-				protoSections = append(protoSections, sec2)
-			}
-		} else {
-			// Legacy flat-list mode: wrap all items in a single section
-			sectionTitle := strings.TrimSpace(req.TopText)
-			if sectionTitle == "" {
-				sectionTitle = "Menu"
-			}
-			var rows []*waE2E.ListMessage_Row
-			for _, item := range req.List {
-				rowTitle := strings.TrimSpace(item.Title)
-				if rowTitle == "" {
-					continue
-				}
-				rowID := resolveRowID(item)
-				if rowID == "" {
-					rowID = rowTitle
-				}
-				row := &waE2E.ListMessage_Row{
-					RowID: proto.String(rowID),
-					Title: proto.String(rowTitle),
-				}
-				if desc := strings.TrimSpace(item.Description); desc != "" {
-					row.Description = proto.String(desc)
-				}
-				rows = append(rows, row)
-			}
-			if len(rows) > 0 {
-				protoSections = append(protoSections, &waE2E.ListMessage_Section{
-					Title: proto.String(sectionTitle),
-					Rows:  rows,
-				})
-			}
-		}
-
-		if len(protoSections) == 0 {
-			s.Respond(w, r, http.StatusBadRequest,
-				errors.New("no valid sections/rows found in Payload"))
+		finalMsg, extraNodes, err := buildNativeFlowListMessage(&req, body, envelope)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
-		// ── 4. Validate recipient ────────────────────────────────────────────
-
-		recipient, err := validateMessageFields(r.Context(), clientManager.GetWhatsmeowClient(txtid), req.Phone, req.ContextInfo.StanzaID, req.ContextInfo.Participant)
+		recipient, err := validateMessageFields(r.Context(), client, req.Phone, req.ContextInfo.StanzaID, req.ContextInfo.Participant)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -2681,89 +2556,10 @@ func (s *server) SendList() http.HandlerFunc {
 
 		msgid := req.Id
 		if msgid == "" {
-			msgid = clientManager.GetWhatsmeowClient(txtid).GenerateMessageID()
+			msgid = client.GenerateMessageID()
 		}
 
-		// ── 5. Build ListMessage protobuf ────────────────────────────────────
-
-		buttonText := strings.TrimSpace(req.ButtonText)
-		if buttonText == "" {
-			buttonText = "Select"
-		}
-
-		listMsg := &waE2E.ListMessage{
-			Description: proto.String(body),
-			ButtonText:  proto.String(buttonText),
-			ListType:    waE2E.ListMessage_SINGLE_SELECT.Enum(), // always SINGLE_SELECT
-			Sections:    protoSections,
-		}
-
-		if t := strings.TrimSpace(req.TopText); t != "" {
-			listMsg.Title = proto.String(t)
-		}
-		if t := strings.TrimSpace(req.FooterText); t != "" {
-			listMsg.FooterText = proto.String(t)
-		}
-
-		// ContextInfo / reply / mentions / forward
-		if req.ContextInfo.StanzaID != nil {
-			qm := req.QuotedMessage
-			if qm == nil {
-				qm = &waE2E.Message{Conversation: proto.String("")}
-			}
-			listMsg.ContextInfo = &waE2E.ContextInfo{
-				StanzaID:      proto.String(*req.ContextInfo.StanzaID),
-				Participant:   proto.String(*req.ContextInfo.Participant),
-				QuotedMessage: qm,
-			}
-		}
-		if req.ContextInfo.MentionedJID != nil {
-			if listMsg.ContextInfo == nil {
-				listMsg.ContextInfo = &waE2E.ContextInfo{}
-			}
-			listMsg.ContextInfo.MentionedJID = req.ContextInfo.MentionedJID
-		}
-		if req.ContextInfo.IsForwarded != nil && *req.ContextInfo.IsForwarded {
-			if listMsg.ContextInfo == nil {
-				listMsg.ContextInfo = &waE2E.ContextInfo{}
-			}
-			listMsg.ContextInfo.IsForwarded = proto.Bool(true)
-		}
-
-		// ── 6. Wrap in DocumentWithCaptionMessage > FutureProofMessage ───────
-		//
-		// WRONG (old):  ViewOnceMessage > FutureProofMessage > ListMessage
-		// CORRECT:      DocumentWithCaptionMessage > FutureProofMessage > ListMessage
-		//
-		// Without the correct wrapper the list message does not render on the
-		// recipient's device and arrives as plain text or is silently dropped.
-
-		finalMsg := &waE2E.Message{
-			DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
-				Message: &waE2E.Message{ListMessage: listMsg},
-			},
-		}
-
-		// ── 7. Extra binary nodes ────────────────────────────────────────────
-		//
-		// Lists require: biz > list(type="product_list", v="2")
-		// Without this node the WhatsApp server does not process the message
-		// as an interactive list.
-
-		extraNodes := []waBinary.Node{{
-			Tag: "biz",
-			Content: []waBinary.Node{{
-				Tag: "list",
-				Attrs: waBinary.Attrs{
-					"type": "product_list",
-					"v":    "2",
-				},
-			}},
-		}}
-
-		// ── 8. Send ──────────────────────────────────────────────────────────
-
-		resp, err := sendMessageWithRecovery(txtid, clientManager.GetWhatsmeowClient(txtid),
+		resp, err := sendMessageWithRecovery(txtid, client,
 			context.Background(), recipient, finalMsg,
 			whatsmeow.SendRequestExtra{
 				ID:              msgid,
@@ -2771,12 +2567,11 @@ func (s *server) SendList() http.HandlerFunc {
 			},
 		)
 		if err != nil {
+			log.Error().Err(err).Str("userid", txtid).Str("recipient", recipient.String()).Msg("Failed to send list message")
 			s.Respond(w, r, http.StatusInternalServerError,
 				fmt.Errorf("error sending message: %v", err))
 			return
 		}
-
-		// ── 9. History & events ──────────────────────────────────────────────
 
 		historyStr := r.Context().Value("userinfo").(Values).Get("History")
 		historyLimit, _ := strconv.Atoi(historyStr)
