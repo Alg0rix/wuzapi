@@ -1,13 +1,24 @@
 package main
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/proto"
+)
+
+const (
+	listFormatEnvVar          = "WUZAPI_LIST_FORMAT"
+	listFormatLegacy          = "legacy"
+	listFormatLegacyBot       = "legacy_bot"
+	listFormatDocumentCaption = "document_caption"
+	listFormatNativeFlow      = "native_flow"
 )
 
 type listItemInput struct {
@@ -28,6 +39,7 @@ type listSectionInput struct {
 }
 
 type listSendInput struct {
+	Format     string             `json:"Format,omitempty"`
 	Envelope   string             `json:"Envelope,omitempty"`
 	Phone      string             `json:"Phone"`
 	ButtonText string             `json:"ButtonText"` // Label on the "open list" button (default: "Select")
@@ -61,6 +73,29 @@ type singleSelectSection struct {
 type singleSelectParams struct {
 	Title    string                `json:"title"`
 	Sections []singleSelectSection `json:"sections"`
+}
+
+// resolveListFormat picks the wire format for SendList.
+// Precedence: per-request Format → explicit non-original Envelope (native_flow)
+// → WUZAPI_LIST_FORMAT env var → default "legacy".
+func resolveListFormat(reqFormat, rawEnvelope string) (string, error) {
+	candidate := strings.ToLower(strings.TrimSpace(reqFormat))
+	if candidate == "" {
+		envMode := strings.ToLower(strings.TrimSpace(rawEnvelope))
+		if envMode == "fork" || envMode == "viewonce" {
+			return listFormatNativeFlow, nil
+		}
+		candidate = strings.ToLower(strings.TrimSpace(os.Getenv(listFormatEnvVar)))
+	}
+	if candidate == "" {
+		return listFormatLegacy, nil
+	}
+	switch candidate {
+	case listFormatLegacy, listFormatLegacyBot, listFormatDocumentCaption, listFormatNativeFlow:
+		return candidate, nil
+	default:
+		return "", fmt.Errorf("Format must be %s, %s, %s or %s", listFormatLegacy, listFormatLegacyBot, listFormatDocumentCaption, listFormatNativeFlow)
+	}
 }
 
 func resolveListBody(req *listSendInput) string {
@@ -106,6 +141,35 @@ func resolveListRowDescription(item listItemInput) string {
 		}
 	}
 	return ""
+}
+
+func buildListContextInfo(req *listSendInput) *waE2E.ContextInfo {
+	var ctxInfo waE2E.ContextInfo
+	hasFields := false
+	if req.ContextInfo.StanzaID != nil {
+		qm := req.QuotedMessage
+		if qm == nil {
+			qm = &waE2E.Message{Conversation: proto.String("")}
+		}
+		ctxInfo.StanzaID = proto.String(*req.ContextInfo.StanzaID)
+		ctxInfo.QuotedMessage = qm
+		if req.ContextInfo.Participant != nil {
+			ctxInfo.Participant = proto.String(*req.ContextInfo.Participant)
+		}
+		hasFields = true
+	}
+	if len(req.ContextInfo.MentionedJID) > 0 {
+		ctxInfo.MentionedJID = req.ContextInfo.MentionedJID
+		hasFields = true
+	}
+	if req.ContextInfo.IsForwarded != nil && *req.ContextInfo.IsForwarded {
+		ctxInfo.IsForwarded = proto.Bool(true)
+		hasFields = true
+	}
+	if !hasFields {
+		return nil
+	}
+	return &ctxInfo
 }
 
 func buildSingleSelectSections(req *listSendInput) []singleSelectSection {
@@ -158,9 +222,102 @@ func buildSingleSelectRows(items []listItemInput) []singleSelectRow {
 	return rows
 }
 
+func buildListMessage(req *listSendInput, body, format, envelope string, isGroup bool) (*waE2E.Message, []waBinary.Node, error) {
+	if format == listFormatNativeFlow {
+		return buildNativeFlowListMessage(req, body, envelope)
+	}
+	return buildLegacyListMessage(req, body, format, isGroup)
+}
+
+// buildLegacyListMessage constructs a native waE2E.ListMessage (SINGLE_SELECT).
+// Unlike pre-1.1.2 code, it does NOT attach a manual <biz><list .../></biz>
+// node: whatsmeow >= 64f1e9c unwraps both plain ListMessage and
+// DocumentWithCaptionMessage > ListMessage in getButtonTypeFromMessage and
+// automatically appends one <biz><list v="2" type="single_select"/></biz> node.
+// Adding a second <biz> node causes WhatsApp to reject the stanza with 479.
+func buildLegacyListMessage(req *listSendInput, body, format string, isGroup bool) (*waE2E.Message, []waBinary.Node, error) {
+	sections := buildSingleSelectSections(req)
+	if len(sections) == 0 {
+		return nil, nil, errors.New("no valid sections/rows found in Payload")
+	}
+
+	protoSections := make([]*waE2E.ListMessage_Section, 0, len(sections))
+	for _, sec := range sections {
+		protoRows := make([]*waE2E.ListMessage_Row, 0, len(sec.Rows))
+		for _, r := range sec.Rows {
+			row := &waE2E.ListMessage_Row{
+				RowID: proto.String(r.ID),
+				Title: proto.String(r.Title),
+			}
+			if r.Description != "" {
+				row.Description = proto.String(r.Description)
+			}
+			protoRows = append(protoRows, row)
+		}
+		protoSec := &waE2E.ListMessage_Section{Rows: protoRows}
+		if sec.Title != "" {
+			protoSec.Title = proto.String(sec.Title)
+		}
+		protoSections = append(protoSections, protoSec)
+	}
+
+	buttonText := strings.TrimSpace(req.ButtonText)
+	if buttonText == "" {
+		buttonText = "Select"
+	}
+
+	listMsg := &waE2E.ListMessage{
+		Description: proto.String(body),
+		ButtonText:  proto.String(buttonText),
+		ListType:    waE2E.ListMessage_SINGLE_SELECT.Enum(),
+		Sections:    protoSections,
+		ContextInfo: buildListContextInfo(req),
+	}
+	if topText := resolveListHeader(req); topText != "" {
+		listMsg.Title = proto.String(topText)
+	}
+	if footerText := resolveListFooter(req); footerText != "" {
+		listMsg.FooterText = proto.String(footerText)
+	}
+
+	switch format {
+	case listFormatLegacy:
+		return &waE2E.Message{ListMessage: listMsg}, nil, nil
+	case listFormatLegacyBot, listFormatDocumentCaption:
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return nil, nil, err
+		}
+		var finalMsg *waE2E.Message
+		if format == listFormatDocumentCaption {
+			finalMsg = &waE2E.Message{
+				DocumentWithCaptionMessage: &waE2E.FutureProofMessage{
+					Message: &waE2E.Message{ListMessage: listMsg},
+				},
+				MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: secret},
+			}
+		} else {
+			finalMsg = &waE2E.Message{
+				ListMessage:        listMsg,
+				MessageContextInfo: &waE2E.MessageContextInfo{MessageSecret: secret},
+			}
+		}
+		var extraNodes []waBinary.Node
+		if !isGroup {
+			extraNodes = []waBinary.Node{{
+				Tag:   "bot",
+				Attrs: waBinary.Attrs{"biz_bot": "1"},
+			}}
+		}
+		return finalMsg, extraNodes, nil
+	default:
+		return nil, nil, fmt.Errorf("unsupported list format %q", format)
+	}
+}
+
 // buildNativeFlowListMessage constructs a modern InteractiveMessage with a
 // single_select native-flow button and the biz > interactive > native_flow
-// stanza node. WhatsApp rejects legacy ListMessage stanzas with error 479.
+// stanza node. Kept behind Format="native_flow" for comparison/fallback.
 func buildNativeFlowListMessage(req *listSendInput, body, envelope string) (*waE2E.Message, []waBinary.Node, error) {
 	sections := buildSingleSelectSections(req)
 	if len(sections) == 0 {
@@ -180,25 +337,9 @@ func buildNativeFlowListMessage(req *listSendInput, body, envelope string) (*waE
 		return nil, nil, err
 	}
 
-	var ctxInfo waE2E.ContextInfo
-	if req.ContextInfo.StanzaID != nil {
-		qm := req.QuotedMessage
-		if qm == nil {
-			qm = &waE2E.Message{Conversation: proto.String("")}
-		}
-		ctxInfo = waE2E.ContextInfo{
-			StanzaID:      proto.String(*req.ContextInfo.StanzaID),
-			QuotedMessage: qm,
-		}
-		if req.ContextInfo.Participant != nil {
-			ctxInfo.Participant = proto.String(*req.ContextInfo.Participant)
-		}
-	}
-	if req.ContextInfo.MentionedJID != nil {
-		ctxInfo.MentionedJID = req.ContextInfo.MentionedJID
-	}
-	if req.ContextInfo.IsForwarded != nil && *req.ContextInfo.IsForwarded {
-		ctxInfo.IsForwarded = proto.Bool(true)
+	ctxInfo := buildListContextInfo(req)
+	if ctxInfo == nil {
+		ctxInfo = &waE2E.ContextInfo{}
 	}
 
 	topText := resolveListHeader(req)
@@ -207,7 +348,7 @@ func buildNativeFlowListMessage(req *listSendInput, body, envelope string) (*waE
 	interactiveMsg := &waE2E.InteractiveMessage{
 		Header:      &waE2E.InteractiveMessage_Header{},
 		Body:        &waE2E.InteractiveMessage_Body{Text: proto.String(body)},
-		ContextInfo: &ctxInfo,
+		ContextInfo: ctxInfo,
 		InteractiveMessage: &waE2E.InteractiveMessage_NativeFlowMessage_{
 			NativeFlowMessage: &waE2E.InteractiveMessage_NativeFlowMessage{
 				Buttons: []*waE2E.InteractiveMessage_NativeFlowMessage_NativeFlowButton{{

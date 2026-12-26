@@ -2528,6 +2528,12 @@ func (s *server) SendList() http.HandlerFunc {
 			return
 		}
 
+		format, err := resolveListFormat(req.Format, req.Envelope)
+		if err != nil {
+			s.Respond(w, r, http.StatusBadRequest, err)
+			return
+		}
+
 		body := resolveListBody(&req)
 		if req.Phone == "" {
 			s.Respond(w, r, http.StatusBadRequest, errors.New("missing Phone in Payload"))
@@ -2542,13 +2548,14 @@ func (s *server) SendList() http.HandlerFunc {
 			return
 		}
 
-		finalMsg, extraNodes, err := buildNativeFlowListMessage(&req, body, envelope)
+		recipient, err := validateMessageFields(r.Context(), client, req.Phone, req.ContextInfo.StanzaID, req.ContextInfo.Participant)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
 		}
 
-		recipient, err := validateMessageFields(r.Context(), client, req.Phone, req.ContextInfo.StanzaID, req.ContextInfo.Participant)
+		isGroup := recipient.Server == types.GroupServer
+		finalMsg, extraNodes, err := buildListMessage(&req, body, format, envelope, isGroup)
 		if err != nil {
 			s.Respond(w, r, http.StatusBadRequest, err)
 			return
@@ -2559,12 +2566,14 @@ func (s *server) SendList() http.HandlerFunc {
 			msgid = client.GenerateMessageID()
 		}
 
+		sendExtra := whatsmeow.SendRequestExtra{ID: msgid}
+		if len(extraNodes) > 0 {
+			sendExtra.AdditionalNodes = &extraNodes
+		}
+
 		resp, err := sendMessageWithRecovery(txtid, client,
 			context.Background(), recipient, finalMsg,
-			whatsmeow.SendRequestExtra{
-				ID:              msgid,
-				AdditionalNodes: &extraNodes,
-			},
+			sendExtra,
 		)
 		if err != nil {
 			log.Error().Err(err).Str("userid", txtid).Str("recipient", recipient.String()).Msg("Failed to send list message")
